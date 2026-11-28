@@ -5,6 +5,9 @@
 package hashmap
 
 import (
+	"encoding/binary"
+	"math"
+	"reflect"
 	"unsafe"
 
 	"github.com/zeebo/xxh3"
@@ -43,24 +46,137 @@ func makeHDIB(hash, dib int) uint64 {
 // hash returns a 48-bit hash for 64-bit environments, or 32-bit hash for
 // 32-bit environments.
 func (m *Map[K, V]) hash(key K) int {
-	// The unsafe package is used here to cast the key into a string container
-	// so that the hasher can work. The hasher normally only accept a string or
-	// []byte, but this effectively allows it to accept value type.
-	// The m.kstr bool, which is set from the New function, indicates that the
-	// key is known to already be a true string. Otherwise, a fake string is
-	// derived by setting the string data to value of the key, and the string
-	// length to the size of the value.
-	var strKey string
 	if m.kstr {
-		strKey = *(*string)(unsafe.Pointer(&key))
-	} else {
-		strKey = *(*string)(unsafe.Pointer(&struct {
-			data unsafe.Pointer
-			len  int
-		}{unsafe.Pointer(&key), m.ksize}))
+		// The key is a true string. Cast it in place so that the hasher can
+		// read the bytes without copying.
+		return int(xxh3.HashString(*(*string)(unsafe.Pointer(&key))) >>
+			dibBitSize)
 	}
-	// Now for the actual hashing.
+	if m.knorm {
+		// The key type contains padding, strings, or interfaces, so its raw
+		// memory is not a deterministic function of its value. Normalize the
+		// key into a padding-free byte representation before hashing.
+		return int(xxh3.Hash(appendNorm(nil, reflect.ValueOf(key))) >>
+			dibBitSize)
+	}
+	// The key is a plain value type with no padding, so its raw memory is
+	// fully determined by its value. Cast it into a fake string container so
+	// that the hasher can read the bytes without copying.
+	strKey := *(*string)(unsafe.Pointer(&struct {
+		data unsafe.Pointer
+		len  int
+	}{unsafe.Pointer(&key), m.ksize}))
 	return int(xxh3.HashString(strKey) >> dibBitSize)
+}
+
+// isPlainType reports whether values of type t have a raw memory
+// representation that is fully determined by their value, i.e. the type
+// contains no alignment padding, strings, or interfaces.
+func isPlainType(t reflect.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		var off uintptr
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if f.Offset != off || !isPlainType(f.Type) {
+				return false
+			}
+			off += f.Type.Size()
+		}
+		return off == t.Size()
+	case reflect.Array:
+		return isPlainType(t.Elem()) &&
+			t.Size() == t.Elem().Size()*uintptr(t.Len())
+	case reflect.String, reflect.Interface:
+		return false
+	default:
+		return true
+	}
+}
+
+// appendNorm appends a canonical, padding-free byte representation of v to
+// dst. Equal values always produce the same bytes.
+func appendNorm(dst []byte, v reflect.Value) []byte {
+	switch v.Kind() {
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			dst = appendNorm(dst, v.Field(i))
+		}
+	case reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			dst = appendNorm(dst, v.Index(i))
+		}
+	case reflect.String:
+		s := v.String()
+		dst = appendNormUint(dst, uint64(len(s)))
+		dst = append(dst, s...)
+	case reflect.Interface:
+		if v.IsNil() {
+			return appendNormUint(dst, 0)
+		}
+		ev := v.Elem()
+		et := ev.Type()
+		// The data word of a reflect.Type interface points to the canonical
+		// runtime type descriptor, which uniquely identifies the type.
+		typ := (*[2]unsafe.Pointer)(unsafe.Pointer(&et))[1]
+		dst = appendNormUint(dst, uint64(uintptr(typ)))
+		dst = appendNorm(dst, ev)
+	case reflect.Bool:
+		if v.Bool() {
+			dst = append(dst, 1)
+		} else {
+			dst = append(dst, 0)
+		}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32,
+		reflect.Int64:
+		dst = appendNormUint(dst, uint64(v.Int()))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32,
+		reflect.Uint64, reflect.Uintptr:
+		dst = appendNormUint(dst, v.Uint())
+	case reflect.Float32:
+		dst = appendNormUint(dst, uint64(math.Float32bits(
+			normZero32(float32(v.Float())))))
+	case reflect.Float64:
+		dst = appendNormUint(dst, math.Float64bits(normZero64(v.Float())))
+	case reflect.Complex64:
+		c := v.Complex()
+		dst = appendNormUint(dst, uint64(math.Float32bits(
+			normZero32(float32(real(c))))))
+		dst = appendNormUint(dst, uint64(math.Float32bits(
+			normZero32(float32(imag(c))))))
+	case reflect.Complex128:
+		c := v.Complex()
+		dst = appendNormUint(dst, math.Float64bits(normZero64(real(c))))
+		dst = appendNormUint(dst, math.Float64bits(normZero64(imag(c))))
+	case reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+		dst = appendNormUint(dst, uint64(v.Pointer()))
+	}
+	return dst
+}
+
+func appendNormUint(dst []byte, n uint64) []byte {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], n)
+	return append(dst, buf[:]...)
+}
+
+// normZero32 and normZero64 collapse negative zero into positive zero so
+// that values that compare equal also hash to the same bytes.
+func normZero32(f float32) float32 {
+	if f == 0 {
+		return 0
+	}
+	return f
+}
+
+func normZero64(f float64) float64 {
+	if f == 0 {
+		return 0
+	}
+	return f
 }
 
 // Map is a hashmap. Like map[string]interface{}
@@ -73,6 +189,7 @@ type Map[K comparable, V any] struct {
 	buckets  []entry[K, V]
 	ksize    int
 	kstr     bool
+	knorm    bool
 }
 
 // New returns a new Map. Like map[string]interface{}
@@ -102,6 +219,7 @@ func (m *Map[K, V]) detectHasher() {
 		m.kstr = true
 	default:
 		m.ksize = int(unsafe.Sizeof(k))
+		m.knorm = !isPlainType(reflect.TypeOf(k))
 	}
 }
 

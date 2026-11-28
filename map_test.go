@@ -5,6 +5,7 @@
 package hashmap
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -15,10 +16,106 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 type keyT = string
 type valueT = interface{}
+
+// paddedKey has alignment padding between its fields and trailing padding.
+type paddedKey struct {
+	a uint8
+	b uint64
+	c uint8
+}
+
+// makePaddedKey returns a paddedKey whose padding bytes are filled with
+// garbage, simulating a key read from reused memory.
+func makePaddedKey(a uint8, b uint64, c uint8) paddedKey {
+	var buf [unsafe.Sizeof(paddedKey{})]byte
+	for i := range buf {
+		buf[i] = 0xAB
+	}
+	buf[0] = a
+	binary.LittleEndian.PutUint64(buf[8:], b)
+	buf[16] = c
+	return *(*paddedKey)(unsafe.Pointer(&buf))
+}
+
+func TestPaddedStructKey(t *testing.T) {
+	var m Map[paddedKey, int]
+	dirty := makePaddedKey(1, 42, 7)
+	clean := paddedKey{a: 1, b: 42, c: 7}
+	if dirty != clean {
+		t.Fatal("keys must compare equal")
+	}
+	if _, ok := m.Set(dirty, 100); ok {
+		t.Fatal("expected no previous value")
+	}
+	if v, ok := m.Get(clean); !ok || v != 100 {
+		t.Fatalf("expected (100, true), got (%v, %v)", v, ok)
+	}
+	if v, ok := m.Set(clean, 200); !ok || v != 100 {
+		t.Fatalf("expected (100, true), got (%v, %v)", v, ok)
+	}
+	if m.Len() != 1 {
+		t.Fatalf("expected len 1, got %v", m.Len())
+	}
+	if v, ok := m.Delete(dirty); !ok || v != 200 {
+		t.Fatalf("expected (200, true), got (%v, %v)", v, ok)
+	}
+	if m.Len() != 0 {
+		t.Fatalf("expected len 0, got %v", m.Len())
+	}
+	if _, ok := m.Get(clean); ok {
+		t.Fatal("expected key to be gone")
+	}
+}
+
+func TestPaddedStructKeyGrow(t *testing.T) {
+	m := New[paddedKey, int](0)
+	for i := 0; i < 1000; i++ {
+		m.Set(makePaddedKey(uint8(i), uint64(i), uint8(i>>8)), i)
+	}
+	if m.Len() != 1000 {
+		t.Fatalf("expected len 1000, got %v", m.Len())
+	}
+	for i := 0; i < 1000; i++ {
+		key := paddedKey{a: uint8(i), b: uint64(i), c: uint8(i >> 8)}
+		if v, ok := m.Get(key); !ok || v != i {
+			t.Fatalf("key %v: expected (%v, true), got (%v, %v)", i, i, v, ok)
+		}
+	}
+	for i := 0; i < 1000; i++ {
+		key := paddedKey{a: uint8(i), b: uint64(i), c: uint8(i >> 8)}
+		if _, ok := m.Delete(key); !ok {
+			t.Fatalf("key %v: expected delete to succeed", i)
+		}
+	}
+	if m.Len() != 0 {
+		t.Fatalf("expected len 0, got %v", m.Len())
+	}
+}
+
+func TestStructWithStringKey(t *testing.T) {
+	type acctKey struct {
+		tenant string
+		acct   uint64
+	}
+	m := New[acctKey, int](0)
+	m.Set(acctKey{tenant: "t1", acct: 9}, 1)
+	// Same value, but backed by a distinct string allocation.
+	tenant := string([]byte{'t', '1'})
+	if v, ok := m.Get(acctKey{tenant: tenant, acct: 9}); !ok || v != 1 {
+		t.Fatalf("expected (1, true), got (%v, %v)", v, ok)
+	}
+	if _, ok := m.Delete(acctKey{tenant: tenant, acct: 9}); !ok {
+		t.Fatal("expected delete to succeed")
+	}
+	if m.Len() != 0 {
+		t.Fatalf("expected len 0, got %v", m.Len())
+	}
+}
 
 func k(key int) keyT {
 	return strconv.FormatInt(int64(key), 10)
